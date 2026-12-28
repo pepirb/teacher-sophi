@@ -166,6 +166,31 @@
 
       // Entradas filtradas por mes
       const monthEntries = entries.filter(e => e.date.startsWith(currentMonth));
+
+      // Alcance de reportes y cierres: solo el mes en pantalla, o todo lo pendiente (varios meses sin cobrar)
+      const [scope, setScope] = useState('month');
+      const scopeEntries = scope === 'all' ? entries : monthEntries;
+      const monthKeysOf = (list) => [...new Set(list.map(e => e.date.slice(0, 7)))].sort();
+      const pendingMonthKeys = monthKeysOf(entries);
+      const totalPending = entries.reduce((sum, e) => sum + e.amount, 0);
+      const monthLabel = (key, withYear = true) => {
+        const [y, m] = key.split('-').map(Number);
+        const name = new Date(y, m - 1, 1).toLocaleString('es-ES', { month: 'long' });
+        return withYear ? `${name} ${y}` : name;
+      };
+      const periodLabel = (keys) => {
+        if (keys.length === 0) return '';
+        if (keys.length === 1) return monthLabel(keys[0]);
+        const first = keys[0], last = keys[keys.length - 1];
+        return `${monthLabel(first, first.slice(0, 4) !== last.slice(0, 4))} – ${monthLabel(last)}`;
+      };
+      const openScoped = (view) => {
+        setScope(monthEntries.length > 0 ? 'month' : 'all');
+        setSelectedReportClients([]); setSelectedCloseClients([]);
+        setCurrentView(view);
+      };
+      const [resetOptions, setResetOptions] = useState({ history: true, clients: false });
+      const [isResetting, setIsResetting] = useState(false);
       
       const [newEntry, setNewEntry] = useState({
         clientId: '', date: new Date().toISOString().split('T')[0],
@@ -268,16 +293,19 @@
 
       const handleCloseMonth = async () => {
         if (selectedCloseClients.length === 0) return;
-        const entriesToClose = monthEntries.filter(e => selectedCloseClients.includes(e.clientId));
+        const entriesToClose = scopeEntries.filter(e => selectedCloseClients.includes(e.clientId));
         const totalClosedAmount = entriesToClose.reduce((sum, e) => sum + e.amount, 0);
-        const closedNames = clients.filter(c => selectedCloseClients.includes(c.id)).map(c => c.name).join(', ');
+        if (entriesToClose.length === 0) return;
+        const closedNames = clients.filter(c => entriesToClose.some(e => e.clientId === c.id)).map(c => c.name).join(', ');
         const historyItem = {
           id: Date.now(), dateClosed: new Date().toLocaleDateString('es-ES'), timestamp: Date.now(),
           clientNames: closedNames, totalAmount: totalClosedAmount, entries: entriesToClose
         };
-        await supabase.from('history').insert(historyToDB(historyItem));
+        const { error: histError } = await supabase.from('history').insert(historyToDB(historyItem));
+        if (histError) return alert('No se pudo archivar el cierre. Revisá la conexión e intentá de nuevo.');
         const entryIds = entriesToClose.map(e => e.id);
-        await supabase.from('entries').delete().in('id', entryIds);
+        const { error: delError } = await supabase.from('entries').delete().in('id', entryIds);
+        if (delError) return alert('El cierre se archivó pero no se pudieron limpiar las clases. Recargá la app.');
         setHistory([historyItem, ...history]);
         setEntries(entries.filter(e => !entryIds.includes(e.id)));
         setCurrentView('dashboard');
@@ -298,17 +326,54 @@
         if (data.history) setHistory(data.history);
       };
 
+      const downloadBackup = () => {
+        const data = { clients, entries, history, exportDate: new Date().toISOString() };
+        const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url; a.download = `sophia_backup_${new Date().toISOString().split('T')[0]}.json`; a.click();
+        URL.revokeObjectURL(url);
+      };
+
+      const handleResetApp = async () => {
+        const parts = [`${entries.length} clases cargadas`];
+        if (resetOptions.history) parts.push(`${history.length} cierres del historial`);
+        if (resetOptions.clients) parts.push(`${clients.length} alumnos`);
+        if (!confirm(`Se van a BORRAR: ${parts.join(', ')}.\n\nAntes se descarga un backup por las dudas. ¿Continuar?`)) return;
+        setIsResetting(true);
+        try {
+          downloadBackup();
+          const steps = [supabase.from('entries').delete().neq('id', 0)];
+          if (resetOptions.history) steps.push(supabase.from('history').delete().neq('id', 0));
+          const results = await Promise.all(steps);
+          if (resetOptions.clients && !results.some(r => r.error)) results.push(await supabase.from('clients').delete().neq('id', ''));
+          if (results.some(r => r.error)) {
+            alert('No se pudo borrar todo. Revisá la conexión y recargá la app antes de seguir.');
+            return;
+          }
+          setEntries([]);
+          if (resetOptions.history) setHistory([]);
+          if (resetOptions.clients) setClients([]);
+          alert('¡Listo! La app quedó en cero. Ya podés cargar las clases de nuevo.');
+          setCurrentView('dashboard');
+        } finally {
+          setIsResetting(false);
+        }
+      };
+
       const resetNewEntry = () => {
         setEditingId(null);
         setNewEntry({ clientId: '', date: new Date().toISOString().split('T')[0], startTime: '16:00', endTime: '17:00', rate: DEFAULT_RATE, guestCount: 0, guestNames: [] });
       };
 
       const handleGenerateReport = () => {
-        const selectedEntries = monthEntries.filter(e => selectedReportClients.includes(e.clientId));
+        const selectedEntries = scopeEntries.filter(e => selectedReportClients.includes(e.clientId));
         const totalAmount = selectedEntries.reduce((sum, e) => sum + e.amount, 0);
         const studentNames = clients.filter(c => selectedReportClients.includes(c.id)).map(c => c.name).join(' y ');
 
-        let text = `¡Hola! 👋 Te paso el detalle de las clases particulares de ${studentNames}:\n\n`;
+        const reportMonths = monthKeysOf(selectedEntries);
+        const multiMonth = reportMonths.length > 1;
+        let text = `¡Hola! 👋 Te paso el detalle de las clases particulares de ${studentNames}${multiMonth ? ` (${periodLabel(reportMonths)})` : ''}:\n\n`;
         text += `💰 *Total a facturar:* ${formatCurrency(totalAmount)}\n\n📅 *Detalle de clases:*\n`;
 
         selectedReportClients.forEach(clientId => {
@@ -316,7 +381,14 @@
           const clientEntries = [...selectedEntries.filter(e => e.clientId === clientId)].sort((a, b) => a.date.localeCompare(b.date));
           if(clientEntries.length > 0) {
             text += `\n🧑‍🎓 *${client.name}:*\n`;
+            let lastMonth = null;
             clientEntries.forEach(e => {
+              const mk = e.date.slice(0, 7);
+              if (multiMonth && mk !== lastMonth) {
+                const sub = clientEntries.filter(x => x.date.startsWith(mk)).reduce((sum, x) => sum + x.amount, 0);
+                text += `\n🗓️ _${monthLabel(mk)}_ — ${formatCurrency(sub)}\n`;
+                lastMonth = mk;
+              }
               const dateParts = e.date.split('-');
               const formattedDate = `${dateParts[2]}/${dateParts[1]}`;
               let extraInfo = e.guestCount > 0 ? ` (+${e.guestCount} invitadas${e.guestNames ? ' - ' + e.guestNames : ''})` : '';
@@ -365,9 +437,8 @@
       
       const VisualReportCard = ({ cardRef, entriesToRender, total, selectedIds }) => {
         const sortedEntries = [...entriesToRender].sort((a,b) => a.date.localeCompare(b.date));
-        const firstEntryDate = sortedEntries.length > 0 ? new Date(sortedEntries[0].date) : new Date();
-        const monthName = firstEntryDate.toLocaleString('es-ES', { month: 'long' });
-        const year = firstEntryDate.getFullYear();
+        const cardMonths = monthKeysOf(sortedEntries);
+        const isMultiMonth = cardMonths.length > 1;
         
         // Mapear alumnos a colores
         const studentColorMap = {};
@@ -391,7 +462,7 @@
                 <p className="text-slate-400 text-xs font-bold uppercase tracking-widest">Resumen de Clases</p>
               </div>
               <div className="text-right">
-                <p className="text-slate-800 font-bold text-sm uppercase">{monthName} {year}</p>
+                <p className="text-slate-800 font-bold text-sm uppercase">{periodLabel(cardMonths)}</p>
                 <p className="text-slate-400 text-[10px] uppercase font-bold tracking-tighter">Recibo Multi-Alumno</p>
               </div>
             </div>
@@ -410,8 +481,29 @@
               })}
             </div>
 
+            {/* Varios meses: resumen por mes en lugar del calendario */}
+            {isMultiMonth && (
+              <div className="bg-white/50 rounded-2xl p-4 border border-slate-100">
+                <h4 className="text-[10px] font-black text-slate-400 uppercase tracking-widest mb-3 text-center">Resumen por Mes</h4>
+                <div className="space-y-2">
+                  {cardMonths.map(mk => {
+                    const list = sortedEntries.filter(e => e.date.startsWith(mk));
+                    return (
+                      <div key={mk} className="flex justify-between items-center bg-white px-3 py-2 rounded-xl border border-slate-100">
+                        <div className="flex flex-col">
+                          <span className="text-xs font-black text-slate-800 uppercase">{monthLabel(mk)}</span>
+                          <span className="text-[9px] text-slate-400 font-bold uppercase">{list.length} clases • {list.reduce((s, e) => s + e.duration, 0).toFixed(1)} hs</span>
+                        </div>
+                        <span className="font-bold text-slate-700 text-sm">{formatCurrency(list.reduce((s, e) => s + e.amount, 0))}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             {/* Calendario Multi-Color */}
-            <div className="bg-white/50 rounded-2xl p-4 border border-slate-100">
+            {!isMultiMonth && <div className="bg-white/50 rounded-2xl p-4 border border-slate-100">
               <h4 className="text-[10px] font-black text-slate-400 uppercase tracking-widest mb-3 text-center">Días Trabajados</h4>
               <div className="grid grid-cols-7 gap-1.5">
                 {Array.from({ length: 31 }).map((_, i) => {
@@ -432,7 +524,7 @@
                   );
                 })}
               </div>
-            </div>
+            </div>}
 
             {/* Detalle con Borde de Color */}
             <div className="space-y-2">
@@ -447,7 +539,7 @@
                         <div className="flex items-center space-x-2">
                            <span className={`text-[9px] font-black uppercase ${color.text}`}>{client?.name}</span>
                            <span className="text-[10px] text-slate-300">•</span>
-                           <span className="text-[10px] font-black text-slate-800">{e.date.split('-').reverse().slice(0,2).join('/')}</span>
+                           <span className="text-[10px] font-black text-slate-800">{e.date.split('-').reverse().slice(0, isMultiMonth ? 3 : 2).join('/')}</span>
                         </div>
                         <span className="text-[9px] text-slate-400 font-bold uppercase">{e.startTime} a {e.endTime} ({e.duration.toFixed(1)}h) {e.guestCount > 0 ? `+ ${e.guestCount} invit.` : ''}</span>
                       </div>
@@ -500,8 +592,14 @@
                 <Icon name="ChevronRight" className="w-5 h-5" />
               </button>
             </div>
-            {monthEntries.length > 0 && (
-              <button onClick={() => { setSelectedReportClients([]); setCurrentView('select_report'); }} className="mt-2 flex items-center justify-center w-full bg-white/20 hover:bg-white/30 transition-colors py-3 rounded-xl text-sm font-medium">
+            {pendingMonthKeys.some(k => k !== currentMonth) && (
+              <div className="flex justify-between items-center bg-white/10 rounded-xl px-4 py-2 mb-2 text-xs">
+                <span className="opacity-80">Total sin cobrar ({pendingMonthKeys.length} {pendingMonthKeys.length === 1 ? 'mes' : 'meses'})</span>
+                <span className="font-bold">{formatCurrency(totalPending)}</span>
+              </div>
+            )}
+            {entries.length > 0 && (
+              <button onClick={() => openScoped('select_report')} className="mt-2 flex items-center justify-center w-full bg-white/20 hover:bg-white/30 transition-colors py-3 rounded-xl text-sm font-medium">
                 <Icon name="FileText" className="w-4 h-4 mr-2" /> Armar Reporte
               </button>
             )}
@@ -509,8 +607,8 @@
           <main className="p-6">
             <div className="flex justify-between items-center mb-4">
               <h3 className="text-lg font-semibold text-slate-800">Por Alumno</h3>
-              {monthEntries.length > 0 && (
-                <button onClick={() => { setSelectedCloseClients([]); setCurrentView('close_month'); }} className="text-sm text-indigo-600 font-medium flex items-center bg-indigo-50 px-3 py-1.5 rounded-full shadow-sm">
+              {entries.length > 0 && (
+                <button onClick={() => openScoped('close_month')} className="text-sm text-indigo-600 font-medium flex items-center bg-indigo-50 px-3 py-1.5 rounded-full shadow-sm">
                   <Icon name="Archive" className="w-4 h-4 mr-1" /> Cerrar Mes
                 </button>
               )}
@@ -629,13 +727,28 @@
         </div>
       );
 
+      const renderScopeToggle = () => (
+        <div className="mb-6">
+          <div className="bg-slate-200/50 p-1 rounded-2xl flex">
+            <button disabled={monthEntries.length === 0} onClick={() => { setScope('month'); setSelectedReportClients([]); setSelectedCloseClients([]); }} className={`flex-1 py-3 rounded-xl text-xs font-black uppercase transition-all disabled:opacity-40 ${scope === 'month' ? 'bg-white text-indigo-600 shadow-sm' : 'text-slate-500'}`}>Solo {monthLabel(currentMonth, false)}</button>
+            <button onClick={() => { setScope('all'); setSelectedReportClients([]); setSelectedCloseClients([]); }} className={`flex-1 py-3 rounded-xl text-xs font-black uppercase transition-all ${scope === 'all' ? 'bg-white text-indigo-600 shadow-sm' : 'text-slate-500'}`}>Todo lo pendiente</button>
+          </div>
+          <p className="text-[10px] text-slate-400 font-bold uppercase mt-2 text-center">
+            {scope === 'all' ? `Incluye ${periodLabel(pendingMonthKeys)}` : `Incluye solo ${monthLabel(currentMonth)}`}
+          </p>
+        </div>
+      );
+
       const renderCloseMonthView = () => {
-        const clientsWithEntries = Object.values(summaryByStudent);
+        const clientsWithEntries = clients.filter(c => scopeEntries.some(e => e.clientId === c.id)).map(c => ({
+          id: c.id, clientName: c.name,
+          totalAmount: scopeEntries.filter(e => e.clientId === c.id).reduce((sum, e) => sum + e.amount, 0)
+        }));
         return (
           <div className="h-full bg-slate-50 flex flex-col animate-fade-in">
             <header className="bg-white p-4 flex items-center border-b border-slate-100 shrink-0">
               <button onClick={() => setCurrentView('dashboard')} className="p-2 -ml-2 text-slate-500"><Icon name="ChevronLeft" className="w-6 h-6" /></button>
-              <h2 className="text-lg font-semibold ml-2 text-slate-800">Cerrar Mes</h2>
+              <h2 className="text-lg font-semibold ml-2 text-slate-800">{scope === 'all' ? 'Cerrar Pendientes' : 'Cerrar Mes'}</h2>
             </header>
             <main className="flex-1 overflow-y-auto p-6">
               <div className="bg-white p-6 rounded-3xl border border-slate-200 mb-6 text-center shadow-sm">
@@ -643,6 +756,7 @@
                 <h3 className="text-lg font-black text-slate-800 leading-tight uppercase">¿Qué alumnos ya pagaron?</h3>
                 <p className="text-xs text-slate-400 font-bold uppercase mt-2">Selecciona para archivar sus clases en el historial y limpiar el panel.</p>
               </div>
+              {renderScopeToggle()}
               <div className="space-y-3">
                 {clientsWithEntries.map(student => {
                   const isSelected = selectedCloseClients.includes(student.id);
@@ -709,7 +823,7 @@
       };
 
       const renderSelectReportView = () => {
-        const clientsWithEntries = clients.filter(c => monthEntries.some(e => e.clientId === c.id));
+        const clientsWithEntries = clients.filter(c => scopeEntries.some(e => e.clientId === c.id));
         return (
           <div className="h-full bg-slate-50 flex flex-col animate-fade-in">
             <header className="bg-white p-4 flex items-center border-b border-slate-100 shrink-0">
@@ -717,6 +831,7 @@
               <h2 className="text-lg font-semibold ml-2 text-slate-800">Reporte</h2>
             </header>
             <main className="flex-1 overflow-y-auto p-6">
+              {renderScopeToggle()}
               <h3 className="text-sm font-semibold text-slate-500 uppercase tracking-wider mb-4 px-1">¿A quiénes incluimos?</h3>
               <div className="space-y-3">
                 {clientsWithEntries.map(client => {
@@ -724,7 +839,8 @@
                   return (
                     <div key={client.id} onClick={() => toggleClientForReport(client.id)} className={`flex items-center p-4 rounded-2xl border transition-all cursor-pointer ${isSelected ? 'bg-indigo-50 border-indigo-200' : 'bg-white border-slate-200 opacity-60'}`}>
                       <div className="mr-4 text-indigo-600">{isSelected ? <Icon name="CheckSquare" className="w-6 h-6" /> : <Icon name="Square" className="w-6 h-6 text-slate-300" />}</div>
-                      <span className={`text-lg font-black ${isSelected ? 'text-indigo-800' : 'text-slate-700'}`}>{client.name}</span>
+                      <span className={`flex-1 text-lg font-black ${isSelected ? 'text-indigo-800' : 'text-slate-700'}`}>{client.name}</span>
+                      <span className={`text-xs font-bold ${isSelected ? 'text-indigo-600' : 'text-slate-400'}`}>{formatCurrency(scopeEntries.filter(e => e.clientId === client.id).reduce((sum, e) => sum + e.amount, 0))}</span>
                     </div>
                   )
                 })}
@@ -752,8 +868,8 @@
               <div className="animate-fade-in scale-95 origin-top">
                 <VisualReportCard 
                   cardRef={receiptRef} 
-                  entriesToRender={monthEntries.filter(e => selectedReportClients.includes(e.clientId))}
-                  total={monthEntries.filter(e => selectedReportClients.includes(e.clientId)).reduce((sum, e) => sum + e.amount, 0)} 
+                  entriesToRender={scopeEntries.filter(e => selectedReportClients.includes(e.clientId))}
+                  total={scopeEntries.filter(e => selectedReportClients.includes(e.clientId)).reduce((sum, e) => sum + e.amount, 0)} 
                   selectedIds={selectedReportClients} 
                 />
               </div>
@@ -823,14 +939,7 @@
                 <div className="bg-white p-6 rounded-3xl border border-slate-200 shadow-sm space-y-4">
                   <h3 className="text-sm font-black text-slate-800 uppercase">Exportar datos</h3>
                   <p className="text-xs text-slate-500">Descarga todos tus datos (alumnos, clases e historial) en un archivo. Util para hacer backup o migrar a otro dispositivo.</p>
-                  <button onClick={() => {
-                    const data = { clients, entries, history, exportDate: new Date().toISOString() };
-                    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
-                    const url = URL.createObjectURL(blob);
-                    const a = document.createElement('a');
-                    a.href = url; a.download = `sophia_backup_${new Date().toISOString().split('T')[0]}.json`; a.click();
-                    URL.revokeObjectURL(url);
-                  }} className="w-full bg-indigo-600 text-white font-bold py-3 rounded-xl">EXPORTAR TODO</button>
+                  <button onClick={downloadBackup} className="w-full bg-indigo-600 text-white font-bold py-3 rounded-xl">EXPORTAR TODO</button>
                 </div>
                 <div className="bg-white p-6 rounded-3xl border border-slate-200 shadow-sm space-y-4">
                   <h3 className="text-sm font-black text-slate-800 uppercase">Importar datos</h3>
@@ -884,6 +993,21 @@
                       alert('Error al leer los datos. Asegurate de pegar todo el texto.');
                     }
                   }} className="w-full bg-emerald-600 text-white font-bold py-3 rounded-xl">IMPORTAR TEXTO</button>
+                </div>
+                <div className="bg-white p-6 rounded-3xl border border-red-200 shadow-sm space-y-4">
+                  <h3 className="text-sm font-black text-red-600 uppercase">Cerear la app</h3>
+                  <p className="text-xs text-slate-500">Borra todas las clases cargadas ({entries.length}) para empezar de cero y volver a cargarlas. Antes de borrar se descarga un backup automáticamente.</p>
+                  <div className="space-y-2">
+                    <div onClick={() => setResetOptions({ ...resetOptions, history: !resetOptions.history })} className="flex items-center cursor-pointer">
+                      <div className="mr-3 text-red-600">{resetOptions.history ? <Icon name="CheckSquare" className="w-5 h-5" /> : <Icon name="Square" className="w-5 h-5 text-slate-300" />}</div>
+                      <span className="text-xs font-bold text-slate-700">Borrar también el historial de cierres ({history.length})</span>
+                    </div>
+                    <div onClick={() => setResetOptions({ ...resetOptions, clients: !resetOptions.clients })} className="flex items-center cursor-pointer">
+                      <div className="mr-3 text-red-600">{resetOptions.clients ? <Icon name="CheckSquare" className="w-5 h-5" /> : <Icon name="Square" className="w-5 h-5 text-slate-300" />}</div>
+                      <span className="text-xs font-bold text-slate-700">Borrar también los alumnos ({clients.length})</span>
+                    </div>
+                  </div>
+                  <button disabled={isResetting} onClick={handleResetApp} className="w-full bg-red-600 disabled:bg-slate-300 text-white font-bold py-3 rounded-xl">{isResetting ? 'BORRANDO...' : 'CEREAR APP'}</button>
                 </div>
               </main>
             </div>
