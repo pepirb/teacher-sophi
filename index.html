@@ -168,8 +168,8 @@
       const monthEntries = entries.filter(e => e.date.startsWith(currentMonth));
 
       // Alcance de reportes y cierres: solo el mes en pantalla, o todo lo pendiente (varios meses sin cobrar)
-      const [scope, setScope] = useState('month');
-      const scopeEntries = scope === 'all' ? entries : monthEntries;
+      const [selectedMonths, setSelectedMonths] = useState([]);
+      const scopeEntries = entries.filter(e => selectedMonths.includes(e.date.slice(0, 7)));
       const monthKeysOf = (list) => [...new Set(list.map(e => e.date.slice(0, 7)))].sort();
       const pendingMonthKeys = monthKeysOf(entries);
       const totalPending = entries.reduce((sum, e) => sum + e.amount, 0);
@@ -185,7 +185,7 @@
         return `${monthLabel(first, first.slice(0, 4) !== last.slice(0, 4))} – ${monthLabel(last)}`;
       };
       const openScoped = (view) => {
-        setScope(monthEntries.length > 0 ? 'month' : 'all');
+        setSelectedMonths(monthEntries.length > 0 ? [currentMonth] : monthKeysOf(entries));
         setSelectedReportClients([]); setSelectedCloseClients([]);
         setCurrentView(view);
       };
@@ -248,7 +248,9 @@
           guestNames: newEntry.guestNames.filter(name => typeof name === 'string' && name.trim() !== '').join(', '),
           amount: amount
         };
-        await supabase.from('entries').upsert(entryToDB(entryData));
+        const { error: saveError } = await supabase.from('entries').upsert(entryToDB(entryData));
+        if (saveError) return alert('No se pudo guardar la clase. Revisá la conexión e intentá de nuevo.');
+        setCurrentMonth(entryData.date.slice(0, 7));
         if (editingId) {
           setEntries(entries.map(e => e.id === editingId ? entryData : e));
           setCurrentView('dashboard');
@@ -363,7 +365,9 @@
 
       const resetNewEntry = () => {
         setEditingId(null);
-        setNewEntry({ clientId: '', date: new Date().toISOString().split('T')[0], startTime: '16:00', endTime: '17:00', rate: DEFAULT_RATE, guestCount: 0, guestNames: [] });
+        const now = new Date();
+        const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+        setNewEntry({ clientId: '', date: today.startsWith(currentMonth) ? today : `${currentMonth}-01`, startTime: '16:00', endTime: '17:00', rate: DEFAULT_RATE, guestCount: 0, guestNames: [] });
       };
 
       const handleGenerateReport = () => {
@@ -727,17 +731,32 @@
         </div>
       );
 
-      const renderScopeToggle = () => (
-        <div className="mb-6">
-          <div className="bg-slate-200/50 p-1 rounded-2xl flex">
-            <button disabled={monthEntries.length === 0} onClick={() => { setScope('month'); setSelectedReportClients([]); setSelectedCloseClients([]); }} className={`flex-1 py-3 rounded-xl text-xs font-black uppercase transition-all disabled:opacity-40 ${scope === 'month' ? 'bg-white text-indigo-600 shadow-sm' : 'text-slate-500'}`}>Solo {monthLabel(currentMonth, false)}</button>
-            <button onClick={() => { setScope('all'); setSelectedReportClients([]); setSelectedCloseClients([]); }} className={`flex-1 py-3 rounded-xl text-xs font-black uppercase transition-all ${scope === 'all' ? 'bg-white text-indigo-600 shadow-sm' : 'text-slate-500'}`}>Todo lo pendiente</button>
+      const changeMonths = (keys) => { setSelectedMonths(keys); setSelectedReportClients([]); setSelectedCloseClients([]); };
+      const renderScopeToggle = () => {
+        const allSelected = pendingMonthKeys.every(k => selectedMonths.includes(k));
+        return (
+          <div className="mb-6">
+            <div className="flex justify-between items-center mb-3 px-1">
+              <h3 className="text-sm font-semibold text-slate-500 uppercase tracking-wider">¿Qué meses?</h3>
+              {pendingMonthKeys.length > 1 && (
+                <button onClick={() => changeMonths(allSelected ? [] : pendingMonthKeys)} className="text-xs font-black text-indigo-600 uppercase">{allSelected ? 'Ninguno' : 'Todos'}</button>
+              )}
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {pendingMonthKeys.map(mk => {
+                const on = selectedMonths.includes(mk);
+                const sub = entries.filter(e => e.date.startsWith(mk)).reduce((sum, e) => sum + e.amount, 0);
+                return (
+                  <button key={mk} onClick={() => changeMonths(on ? selectedMonths.filter(k => k !== mk) : [...selectedMonths, mk].sort())} className={`px-4 py-2 rounded-2xl border text-left transition-all ${on ? 'bg-indigo-600 border-indigo-600 text-white shadow-md' : 'bg-white border-slate-200 text-slate-500'}`}>
+                    <span className="block text-xs font-black uppercase">{monthLabel(mk)}</span>
+                    <span className={`block text-[10px] font-bold ${on ? 'text-indigo-100' : 'text-slate-400'}`}>{formatCurrency(sub)}</span>
+                  </button>
+                );
+              })}
+            </div>
           </div>
-          <p className="text-[10px] text-slate-400 font-bold uppercase mt-2 text-center">
-            {scope === 'all' ? `Incluye ${periodLabel(pendingMonthKeys)}` : `Incluye solo ${monthLabel(currentMonth)}`}
-          </p>
-        </div>
-      );
+        );
+      };
 
       const renderCloseMonthView = () => {
         const clientsWithEntries = clients.filter(c => scopeEntries.some(e => e.clientId === c.id)).map(c => ({
@@ -748,7 +767,7 @@
           <div className="h-full bg-slate-50 flex flex-col animate-fade-in">
             <header className="bg-white p-4 flex items-center border-b border-slate-100 shrink-0">
               <button onClick={() => setCurrentView('dashboard')} className="p-2 -ml-2 text-slate-500"><Icon name="ChevronLeft" className="w-6 h-6" /></button>
-              <h2 className="text-lg font-semibold ml-2 text-slate-800">{scope === 'all' ? 'Cerrar Pendientes' : 'Cerrar Mes'}</h2>
+              <h2 className="text-lg font-semibold ml-2 text-slate-800">{selectedMonths.length > 1 ? 'Cerrar Meses' : 'Cerrar Mes'}</h2>
             </header>
             <main className="flex-1 overflow-y-auto p-6">
               <div className="bg-white p-6 rounded-3xl border border-slate-200 mb-6 text-center shadow-sm">
@@ -920,8 +939,9 @@
                 <div className="bg-white/10 p-6 rounded-full mb-6"><Icon name="CheckCircle2" className="w-20 h-20 text-green-300" /></div>
                 <h2 className="text-3xl font-black mb-2 text-center leading-tight uppercase tracking-tighter">¡LISTO!</h2>
                 <div className="bg-white text-slate-800 p-8 rounded-3xl w-full max-sm shadow-2xl text-center">
-                  <p className="text-[10px] text-slate-400 font-black uppercase tracking-widest mb-1">A cobrar por hoy</p>
+                  <p className="text-[10px] text-slate-400 font-black uppercase tracking-widest mb-1">A cobrar por esta clase</p>
                   <p className="text-4xl font-black text-indigo-600 mb-6">{formatCurrency(lastAddedAmount)}</p>
+                  <button onClick={() => { setEditingId(null); setNewEntry({ ...newEntry, guestCount: 0, guestNames: [] }); setCurrentView('add_entry'); }} className="w-full bg-indigo-600 text-white font-black py-4 rounded-2xl text-lg mb-3">CARGAR OTRA CLASE</button>
                   <button onClick={() => setCurrentView('dashboard')} className="w-full bg-slate-100 text-slate-800 font-black py-4 rounded-2xl text-lg hover:bg-slate-200">ENTENDIDO</button>
                 </div>
               </div>
