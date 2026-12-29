@@ -2,7 +2,7 @@
 
 App web para que Sophia lleve el control de sus clases particulares.
 
-Una sola página en React + Tailwind, todo embebido en `index.html` (sin build step). Los datos se guardan en `localStorage` del navegador.
+Una sola página en React + Tailwind, todo embebido en `index.html` (sin build step). Los datos se guardan en Supabase (esquema en `supabase-schema.sql`).
 
 ## Funcionalidades
 
