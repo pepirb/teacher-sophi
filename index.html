@@ -124,15 +124,20 @@
       const [entries, setEntries] = useState([]);
       const [history, setHistory] = useState([]);
       const [loading, setLoading] = useState(true);
+      const [loadError, setLoadError] = useState(false);
 
       // Cargar datos de Supabase al iniciar
       useEffect(() => {
         const loadData = async () => {
-          const [cRes, eRes, hRes] = await Promise.all([
-            supabase.from('clients').select('*').order('created_at'),
-            supabase.from('entries').select('*').order('date'),
-            supabase.from('history').select('*').order('closed_timestamp', { ascending: false })
-          ]);
+          let cRes, eRes, hRes;
+          try {
+            [cRes, eRes, hRes] = await Promise.all([
+              supabase.from('clients').select('*').order('created_at'),
+              supabase.from('entries').select('*').order('date'),
+              supabase.from('history').select('*').order('closed_timestamp', { ascending: false })
+            ]);
+          } catch (err) { cRes = { error: err }; }
+          if (!cRes || cRes.error || eRes.error || hRes.error) { setLoadError(true); setLoading(false); return; }
           if (cRes.data) setClients(cRes.data.map(c => ({ id: c.id, name: c.name })));
           if (eRes.data) setEntries(eRes.data.map(entryFromDB));
           if (hRes.data) setHistory(hRes.data.map(historyFromDB));
@@ -285,7 +290,8 @@
         if (newClient.name.trim()) {
           const newId = Date.now().toString();
           const client = { id: newId, name: newClient.name.trim() };
-          await supabase.from('clients').insert(client);
+          const { error: clientError } = await supabase.from('clients').insert(client);
+          if (clientError) return alert('No se pudo guardar el alumno. Revisá la conexión e intentá de nuevo.');
           setClients([...clients, client]);
           setNewEntry({ ...newEntry, clientId: newId });
           setNewClient({ name: '' });
@@ -915,8 +921,15 @@
               <p className="text-lg font-bold">Cargando...</p>
             </div>
           )}
-          {!loading && currentView === 'dashboard' && renderDashboardView()}
-          {!loading && currentView === 'add_entry' && renderAddEntryView()}
+          {!loading && loadError && (
+            <div className="h-full flex flex-col items-center justify-center bg-slate-800 text-white p-8 text-center">
+              <p className="text-xl font-black mb-3 uppercase">No se pudo conectar</p>
+              <p className="text-sm opacity-80 mb-6">La app no puede llegar a la base de datos, así que no se puede cargar ni guardar nada por ahora. Revisá tu conexión y volvé a intentar; si sigue igual, avisale a Pepi.</p>
+              <button onClick={() => location.reload()} className="bg-white text-slate-800 font-black py-3 px-8 rounded-2xl">REINTENTAR</button>
+            </div>
+          )}
+          {!loading && !loadError && currentView === 'dashboard' && renderDashboardView()}
+          {!loading && !loadError && currentView === 'add_entry' && renderAddEntryView()}
           {currentView === 'add_client' && (
             <div className="h-full bg-slate-50 flex flex-col p-6 pt-12 animate-fade-in">
               <div className="flex justify-between items-center mb-8 shrink-0">
